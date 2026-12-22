@@ -8,7 +8,9 @@
 //   and only patched when the string the code looks up there really is L"hide".
 // Server: the json's MaxPlayers is clamped to mh.netMaxPlayerCount (100) and the engine's session keeps its own limit
 //   (the ?MaxPlayers= launch option). This sets the cvar live and every GameSession's MaxPlayers to the target, so a
-//   big server needs only "MaxPlayers" in DedicatedServerConfig.json.
+//   big server needs only "MaxPlayers" in DedicatedServerConfig.json. 0.7.21 clamps the json's value while it loads,
+//   before the cvar can be raised, and advertises that copy (MotorTownGameState.Net_ServerConfig.MaxNumPlayers), so that is
+//   set too, before the server registers itself in the list.
 //
 // Settings: plugins\big_servers.ini
 //   [General] Disabled=1
@@ -48,8 +50,10 @@ static void showHidden() {
 
 // ---- server ----
 static int target;
-static uintptr_t cSession, fExec, ksl;
-static int oMax = -1, pCmd = -1;
+static uintptr_t cSession, cState, fExec, ksl;
+static int oMax = -1, oAdvertised = -1, pCmd = -1;
+struct Cached { int idx = -1; uintptr_t o = 0; bool ok() const { return o && api->object(idx) == o; } };
+static Cached session, state;
 static int jsonMaxPlayers() {  // DedicatedServerConfig.json at the build root (Binaries\Win64\..\..\..)
     // shortcut: ignores a -DediConfig= path on the command line; read that too if someone keeps the json elsewhere.
     std::wstring p = gameDir() + L"..\\..\\..\\DedicatedServerConfig.json";
@@ -63,26 +67,35 @@ static int jsonMaxPlayers() {  // DedicatedServerConfig.json at the build root (
     at = s.find(':', at);
     return at == std::string::npos ? 0 : atoi(s.c_str() + at + 1);
 }
-static void serverTick(void*) {
-    static bool cvarSet;
-    if (!cvarSet && fExec && ksl && pCmd >= 0) {
-        wchar_t cmd[64];
-        swprintf_s(cmd, L"mh.netMaxPlayerCount %d", target);
-        unsigned char p[0x40] = {0};
-        struct { const wchar_t* d; int n, m; } fs = {cmd, (int)wcslen(cmd) + 1, (int)wcslen(cmd) + 1};
-        memcpy(p + pCmd, &fs, sizeof fs);
-        api->process_event(ksl, fExec, p);
-        cvarSet = true;
-        MT_LOG("server: mh.netMaxPlayerCount %d", target);
+static void setCvar(void*) {
+    wchar_t cmd[64];
+    swprintf_s(cmd, L"mh.netMaxPlayerCount %d", target);
+    unsigned char p[0x40] = {0};
+    struct { const wchar_t* d; int n, m; } fs = {cmd, (int)wcslen(cmd) + 1, (int)wcslen(cmd) + 1};
+    memcpy(p + pCmd, &fs, sizeof fs);
+    api->process_event(ksl, fExec, p);
+    MT_LOG("server: mh.netMaxPlayerCount %d", target);
+}
+static void raise(const Cached& c, int at, const char* what) {
+    if (!c.ok() || at < 0) return;
+    int was = get<int>(c.o + at);
+    if (was == target) return;
+    wr(c.o + at, &target, 4);
+    MT_LOG("server: %s %d -> %d", what, was, target);
+}
+// On the plugin's own thread: a walk over a server's million objects takes ~150 ms, and only runs while one is missing.
+static void serverCheck() {
+    if (!session.ok() || (cState && !state.ok())) {
+        for (int i = 0, n = api->num_objects(); i < n; i++) {
+            uintptr_t o = api->object(i);
+            if (!o || isCDO(o)) continue;
+            uintptr_t c = classOf(o);
+            if (api->is_a(c, cSession)) session = {i, o};
+            else if (cState && api->is_a(c, cState)) state = {i, o};
+        }
     }
-    for (int i = 0, n = api->num_objects(); i < n; i++) {
-        uintptr_t o = api->object(i);
-        if (!o || isCDO(o) || !api->is_a(classOf(o), cSession)) continue;
-        int was = get<int>(o + oMax);
-        if (was == target) continue;
-        wr(o + oMax, &target, 4);
-        MT_LOG("server: %s MaxPlayers %d -> %d", objName(classOf(o)).c_str(), was, target);
-    }
+    raise(session, oMax, "session MaxPlayers");
+    raise(state, oAdvertised, "advertised MaxPlayers");
 }
 static DWORD WINAPI serverRun(LPVOID) {
     if (!api->wait_engine(INFINITE)) return 0;
@@ -91,11 +104,18 @@ static DWORD WINAPI serverRun(LPVOID) {
     fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
     if (cSession) oMax = off(cSession, "MaxPlayers");
     if (fExec) pCmd = off(fExec, "Command");
+    cState = api->find_object("Class", "MotorTownGameState", "/Script/MotorTown");
+    uintptr_t sConfig = api->find_object("ScriptStruct", "MTServerRuntimeConfig", "/Script/MotorTown");
+    int a = cState ? off(cState, "Net_ServerConfig") : -1, b = sConfig ? off(sConfig, "MaxNumPlayers") : -1;
+    if (a >= 0 && b >= 0) oAdvertised = a + b;
+    else { cState = 0; MT_LOG("server: the advertised slot count was not found -- the list may show 100"); }
     if (!cSession || oMax < 0) { MT_LOG("server: GameSession.MaxPlayers not found -- nothing changed"); return 0; }
     MT_LOG("server: %d slots", target);
     while (!api->stopping()) {  // the session is made when the world loads, and again on a map change
-        if (api->game_thread_ready()) api->run_on_game_thread(serverTick, nullptr);
-        Sleep(5000);
+        static bool cvarSet;
+        if (!cvarSet && fExec && ksl && pCmd >= 0 && api->game_thread_ready()) { api->run_on_game_thread(setCvar, nullptr); cvarSet = true; }
+        serverCheck();
+        Sleep(1000);
     }
     return 0;
 }

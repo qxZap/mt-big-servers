@@ -18,8 +18,13 @@ leaves the game alone.
 
 `MaxPlayers` in `DedicatedServerConfig.json` is clamped to `mh.netMaxPlayerCount` (100), and the engine's session
 keeps its own limit (`?MaxPlayers=` on the launch line). Big Servers sets the cvar live and every `GameSession`'s
-`MaxPlayers` to the json's value, rechecked every 5 s (a new session after a map change gets it too). Tested
-2026-11-20: session 100 -> 1000, listed with `max_players` 1000.
+`MaxPlayers` to the json's value, rechecked every second (a new session after a map change gets it too).
+
+Motor Town 0.7.21 clamps the json's value while it loads, before the cvar can be raised, and advertises that copy
+(`MotorTownGameState.Net_ServerConfig.MaxNumPlayers`), so the plugin sets that too.
+
+Tested 2026-12-23 on 0.7.21: a server with `MaxPlayers` 1000 runs with 1000 slots and can be joined. The public server list
+still showed it as 100, with `hide` 0: on that day none of its 281 servers was marked hidden or listed above 100.
 
 ## Settings
 
